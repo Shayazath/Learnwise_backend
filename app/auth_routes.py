@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import traceback
 
 from fastapi import (
     APIRouter,
@@ -172,86 +173,114 @@ async def login_with_google(
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_async_db),
 ):
-    if not GOOGLE_CLIENT_ID:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Google sign-in is not configured.",
-        )
-
     try:
-        claims = await run_in_threadpool(
-            id_token.verify_oauth2_token,
-            payload.credential,
-            GoogleRequest(),
-            GOOGLE_CLIENT_ID,
-        )
-    except google_auth_errors.TransportError:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Google sign-in is temporarily unavailable.",
-        ) from None
-    except (ValueError, google_auth_errors.GoogleAuthError):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid Google sign-in credential.",
-        ) from None
-
-    google_sub = claims.get("sub")
-    if (
-        not isinstance(google_sub, str)
-        or not 1 <= len(google_sub) <= 255
-        or claims.get("email_verified") is not True
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="A verified Google identity is required.",
-        )
-
-    google_user = select(User).where(User.google_sub == google_sub)
-    user = await db.scalar(google_user)
-    if user is None:
-        email = google_registration_email(claims)
-        email_conflict = HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="An account with this email already exists. Sign in using your existing method.",
-        )
-        name = claims.get("name")
-        full_name = name.strip()[:100] if isinstance(name, str) else ""
-        user = User(
-            full_name=full_name if len(full_name) >= 2 else "LearnYah user",
-            email=email,
-            google_sub=google_sub,
-        )
-        db.add(user)
+        if not GOOGLE_CLIENT_ID:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Google sign-in is not configured.",
+            )
 
         try:
-            await db.commit()
-        except IntegrityError as exc:
-            await db.rollback()
-            if getattr(exc.orig, "sqlstate", None) != "23505":
-                raise
-            # A concurrent sign-in may have just registered this same Google user.
-            user = await db.scalar(google_user)
-            if user is None:
-                raise email_conflict from None
+            claims = await run_in_threadpool(
+                id_token.verify_oauth2_token,
+                payload.credential,
+                GoogleRequest(),
+                GOOGLE_CLIENT_ID,
+            )
+        except google_auth_errors.TransportError:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Google sign-in is temporarily unavailable.",
+            ) from None
+        except (ValueError, google_auth_errors.GoogleAuthError):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid Google sign-in credential.",
+            ) from None
+
+        google_sub = claims.get("sub")
+        if (
+            not isinstance(google_sub, str)
+            or not 1 <= len(google_sub) <= 255
+            or claims.get("email_verified") is not True
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="A verified Google identity is required.",
+            )
+        google_match = User.google_sub == google_sub
+        user_query = select(User).where(google_match)
+        email_error = None
+        try:
+            email = google_registration_email(claims)
+        except HTTPException as exc:
+            # Registration email requirements do not apply to linked Google users.
+            email_error = exc
         else:
-            if WORKATO_ENABLED:
-                background_tasks.add_task(
-                    trigger_student_registration,
-                    request.app.state.http_client,
-                    student_id=str(user.id),
-                    full_name=user.full_name,
-                    email=user.email,
-                    registered_at=datetime.now(timezone.utc).isoformat(),
+            user_query = (
+                select(User)
+                .where(google_match | (User.email == email))
+                .order_by(google_match.desc().nulls_last())
+                .limit(1)
+            )
+
+        user = await db.scalar(user_query)
+        if user is None:
+            if email_error is not None:
+                raise email_error
+
+            name = claims.get("name")
+            full_name = name.strip()[:100] if isinstance(name, str) else ""
+            user = User(
+                full_name=full_name if len(full_name) >= 2 else "LearnYah user",
+                email=email,
+                google_sub=google_sub,
+            )
+            db.add(user)
+
+            try:
+                await db.commit()
+            except IntegrityError as exc:
+                await db.rollback()
+                if getattr(exc.orig, "sqlstate", None) != "23505":
+                    raise
+                user = await db.scalar(user_query)
+            else:
+                if WORKATO_ENABLED:
+                    background_tasks.add_task(
+                        trigger_student_registration,
+                        request.app.state.http_client,
+                        student_id=str(user.id),
+                        full_name=user.full_name,
+                        email=user.email,
+                        registered_at=datetime.now(timezone.utc).isoformat(),
+                    )
+
+        if user is None or user.google_sub != google_sub:
+            if user and user.password_hash and not user.google_sub:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"code": "password_sign_in_required", "email": email},
                 )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this email already exists. Sign in using your existing method.",
+            )
 
-    return {
-        "access_token": create_access_token(user.id),
-        "expires_in": ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-        "token_type": "bearer",
-        "user": UserResponse.model_validate(user),
-    }
-
+        return {
+            "access_token": create_access_token(user.id),
+            "expires_in": ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+            "token_type": "bearer",
+            "user": UserResponse.model_validate(user),
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected error occurred during Google sign-in.",
+        ) from exc
 
 @router.post("/verify-email")
 async def verify_email(
