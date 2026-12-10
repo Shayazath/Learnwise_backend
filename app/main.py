@@ -21,24 +21,86 @@ from pypdf import PdfReader
 from sqlalchemy.orm import Session
 
 from app.auth_routes import router as auth_router
-from app.db import SessionLocal, StudyDocument, User, init_db
+from app.db import (
+    engine,
+    SessionLocal,
+    StudyDocument,
+    User,
+    init_db,
+    init_async_db,
+    close_async_db,
+    get_async_db,
+)
 from app.llm import generate, LLMUnavailableError
 from app.rag import retrieve, split_text
 from app.schemas import ChatRequest, QuizRequest
 from app.config import MAX_UPLOAD_BYTES
+from app.services.workato.workato_service import redact_workato_requests
 from app.services.storage.r2 import (
     R2StorageError,
     calculate_sha256,
     get_storage_service,
 )
+import asyncio
+import sys
+import httpx
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from fastapi.concurrency import run_in_threadpool
 
 logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    init_db()
-    yield
+
+    logger.info("Starting Learnyah backend...")
+    httpx_logger = logging.getLogger("httpx")
+    httpx_logger.addFilter(redact_workato_requests)
+
+    try:
+        # Verify synchronous database connectivity
+        await run_in_threadpool(init_db)
+
+        logger.info("Synchronous database connected")
+
+        # Verify asynchronous database connectivity
+        await init_async_db()
+
+        logger.info("Asynchronous database connected")
+
+        # Initialize shared HTTP client
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(10.0),
+            limits=httpx.Limits(
+                max_connections=20,
+                max_keepalive_connections=10,
+            ),
+        ) as client:
+
+            app.state.http_client = client
+
+            logger.info("HTTPX client initialized")
+
+            logger.info(
+                "Event loop: %s",
+                type(asyncio.get_running_loop()).__name__,
+            )
+
+            logger.info("Learnyah backend started successfully")
+
+            yield
+
+    finally:
+
+        httpx_logger.removeFilter(redact_workato_requests)
+        try:
+            await close_async_db()
+        finally:
+            await run_in_threadpool(engine.dispose)
+
+        logger.info("Learnyah backend shutdown completed")
 
 
 app = FastAPI(
@@ -73,23 +135,29 @@ def home():
 
 
 @app.get("/api/health")
-def health():
+async def health(
+    db: AsyncSession = Depends(get_async_db),
+):
     try:
-        with SessionLocal() as db:
-            db.execute(text("SELECT 1"))
+
+        await db.execute(text("SELECT 1"))
 
         return {
-                "status": "ok",
-                "app": "LearnYah",
-                "llm": "Groq API",
-            }
+            "status": "ok",
+            "app": "LearnYah",
+            "llm": "Groq API",
+            "database": "connected",
+            "database_mode": "async",
+        }
 
-    except Exception:
+    except Exception as exc:
+
+        logger.exception("Database health check failed")
+
         raise HTTPException(
             status_code=503,
-            detail="Database unavailable"
-        )
-    
+            detail="Database unavailable",
+        ) from exc
 
 
 @app.get("/api/documents")
@@ -398,9 +466,16 @@ app.include_router(auth_router)
 if __name__ == "__main__":
     import uvicorn
 
+    loop_type = (
+        "asyncio:SelectorEventLoop"
+        if sys.platform == "win32"
+        else "auto"
+    )
+
     uvicorn.run(
         "app.main:app",
         host="127.0.0.1",
         port=8000,
         reload=True,
+        loop=loop_type,
     )

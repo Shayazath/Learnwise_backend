@@ -1,12 +1,18 @@
+from datetime import datetime, timezone
 
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
+    Request,
     HTTPException,
     Response,
     status,
 )
+from fastapi.concurrency import run_in_threadpool
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.auth import (
@@ -15,11 +21,10 @@ from app.auth import (
     hash_password,
     verify_password,
     create_access_token,
-    set_auth_cookie,
     clear_auth_cookie,
 )
-from app.config import ACCESS_TOKEN_EXPIRE_MINUTES
-from app.db import User, EmailVerification
+from app.config import ACCESS_TOKEN_EXPIRE_MINUTES, OTP_EXPIRE_MINUTES, WORKATO_ENABLED
+from app.db import User, get_async_db
 from app.schemas import (
     RegisterRequest,
     LoginRequest,
@@ -35,11 +40,12 @@ from app.schemas import (
 from app.services.otp.otp_service import (
     send_registration_otp,
     verify_registration_otp,
-    REGISTRATION_PURPOSE,
     send_password_reset_otp,
     verify_password_reset_otp,
     complete_password_reset,
 )
+
+from app.services.workato.workato_service import trigger_student_registration
 
 router = APIRouter(
     prefix="/api/auth",
@@ -51,9 +57,9 @@ router = APIRouter(
     "/register",
     status_code=status.HTTP_202_ACCEPTED,
 )
-def register(
+async def register(
     payload: RegisterRequest,
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_async_db),
 ):
     email = str(payload.email).strip().lower()
     full_name = payload.full_name.strip()
@@ -64,21 +70,16 @@ def register(
             detail="Full name must contain at least 2 characters.",
         )
 
-    existing_user = (
-        db.query(User)
-        .filter(User.email == email)
-        .first()
-    )
-
-    if existing_user:
+    if await db.scalar(select(User.id).where(User.email == email)):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An account with this email already exists.",
         )
 
-    password_hash = hash_password(payload.password)
+    await db.rollback()  # Release the read connection before hashing.
+    password_hash = await run_in_threadpool(hash_password, payload.password)
 
-    send_registration_otp(
+    await send_registration_otp(
         db=db,
         email=email,
         full_name=full_name,
@@ -88,25 +89,24 @@ def register(
     return {
         "message": "Verification code sent to your email address.",
         "email": email,
-        "expires_in": 300,
+        "expires_in": OTP_EXPIRE_MINUTES * 60,
     }
 
+
 @router.post("/login")
-def login(
+async def login(
     payload: LoginRequest,
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_async_db),
 ):
     email = str(payload.email).strip().lower()
 
-    user = (
-        db.query(User)
-        .filter(User.email == email)
-        .first()
-    )
+    user = await db.scalar(select(User).where(User.email == email))
+    if user:
+        db.expunge(user)
+    await db.rollback()
 
-    if not user or not verify_password(
-        payload.password,
-        user.password_hash,
+    if not user or not await run_in_threadpool(
+        verify_password, payload.password, user.password_hash
     ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -130,16 +130,19 @@ def login(
         "token_type": "bearer",
         "user": UserResponse.model_validate(user),
     }
+
+
 @router.post("/verify-email")
-def verify_email(
+async def verify_email(
     payload: VerifyEmailRequest,
-    response: Response,
-    db: Session = Depends(get_db),
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_async_db),
 ):
     email = str(payload.email).strip().lower()
 
     try:
-        verification = verify_registration_otp(
+        verification = await verify_registration_otp(
             db=db,
             email=email,
             otp=payload.otp,
@@ -151,15 +154,9 @@ def verify_email(
                 detail="Invalid registration verification request.",
             )
 
-        existing_user = (
-            db.query(User)
-            .filter(User.email == email)
-            .first()
-        )
-
-        if existing_user:
-            db.delete(verification)
-            db.commit()
+        if await db.scalar(select(User.id).where(User.email == email)):
+            await db.delete(verification)
+            await db.commit()
 
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -173,24 +170,31 @@ def verify_email(
         )
 
         db.add(user)
-        db.delete(verification)
+        await db.delete(verification)
+        await db.flush()
+        registered_at = datetime.now(timezone.utc).isoformat()
+        await db.commit()
 
-        db.commit()
-        db.refresh(user)
-
-    except IntegrityError:
-        db.rollback()
+    except IntegrityError as exc:
+        await db.rollback()
+        if getattr(exc.orig, "sqlstate", None) != "23505":
+            raise
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An account with this email already exists.",
+        ) from None
+
+    if WORKATO_ENABLED:
+        background_tasks.add_task(
+            trigger_student_registration,
+            request.app.state.http_client,
+            student_id=str(user.id),
+            full_name=user.full_name,
+            email=user.email,
+            registered_at=registered_at,
         )
 
-    except Exception:
-        db.rollback()
-        raise
-
     token = create_access_token(user.id)
-    # set_auth_cookie(response, token)
 
     return {
         "message": "Email verified and account created successfully.",
@@ -199,39 +203,20 @@ def verify_email(
         "expires_in": ACCESS_TOKEN_EXPIRE_MINUTES * 60,
     }
 
+
 @router.post("/resend-otp")
-def resend_otp(
+async def resend_otp(
     payload: ResendOTPRequest,
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_async_db),
 ):
     email = str(payload.email).strip().lower()
 
-    verification = (
-        db.query(EmailVerification)
-        .filter(
-            EmailVerification.email == email,
-            EmailVerification.purpose == REGISTRATION_PURPOSE,
-        )
-        .first()
-    )
-
-    if not verification:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No pending registration found. Please register again.",
-        )
-
-    send_registration_otp(
-        db=db,
-        email=email,
-        full_name=verification.full_name,
-        password_hash=verification.password_hash,
-    )
+    await send_registration_otp(db=db, email=email)
 
     return {
         "message": "A new verification code has been sent.",
         "email": email,
-        "expires_in": 300,
+        "expires_in": OTP_EXPIRE_MINUTES * 60,
     }
 
 
@@ -302,17 +287,17 @@ def reset_password(
 
 
 @router.get("/me", response_model=UserResponse)
-def get_me(
+async def get_me(
     current_user: User = Depends(get_current_user),
 ):
     return current_user
 
 
 @router.put("/profile", response_model=UserResponse)
-def update_profile(
+async def update_profile(
     payload: ProfileUpdateRequest,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_async_db),
 ):
     email = str(payload.email).strip().lower()
     full_name = payload.full_name.strip()
@@ -323,13 +308,8 @@ def update_profile(
             detail="Full name must contain at least 2 characters.",
         )
 
-    existing_user = (
-        db.query(User)
-        .filter(
-            User.email == email,
-            User.id != current_user.id,
-        )
-        .first()
+    existing_user = await db.scalar(
+        select(User.id).where(User.email == email, User.id != current_user.id)
     )
 
     if existing_user:
@@ -342,11 +322,10 @@ def update_profile(
     current_user.email = email
 
     try:
-        db.commit()
-        db.refresh(current_user)
+        await db.commit()
 
     except IntegrityError:
-        db.rollback()
+        await db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This email address is already in use.",
@@ -356,13 +335,13 @@ def update_profile(
 
 
 @router.put("/change-password")
-def change_password(
+async def change_password(
     payload: ChangePasswordRequest,
-    response: Response,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_async_db),
 ):
-    if not verify_password(
+    if not await run_in_threadpool(
+        verify_password,
         payload.current_password,
         current_user.password_hash,
     ):
@@ -377,16 +356,14 @@ def change_password(
             detail="Your new password must be different from your current password.",
         )
 
-    current_user.password_hash = hash_password(
-        payload.new_password
+    current_user.password_hash = await run_in_threadpool(
+        hash_password, payload.new_password,
     )
 
-    db.commit()
-    db.refresh(current_user)
+    await db.commit()
 
     # Issue a fresh access token after changing the password.
     token = create_access_token(current_user.id)
-    # set_auth_cookie(response, token)
 
     return {
         "message": "Password changed successfully.",

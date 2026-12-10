@@ -19,6 +19,16 @@ from sqlalchemy.orm import (
     mapped_column,
     sessionmaker,
 )
+
+from typing import AsyncGenerator
+
+from sqlalchemy.engine import make_url
+
+from sqlalchemy.ext.asyncio import (
+    create_async_engine,
+    async_sessionmaker,
+    AsyncSession,
+)
 import uuid
 
 from app.config import DATABASE_URL, DATA_DIR, UPLOAD_DIR
@@ -31,6 +41,7 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 # PostgreSQL connection
 engine = create_engine(
     DATABASE_URL,
+    hide_parameters=True,
     pool_pre_ping=True,
     pool_size=2,
     max_overflow=3,
@@ -41,7 +52,40 @@ SessionLocal = sessionmaker(
     autoflush=False,
     autocommit=False,
 )
+# Asynchronous PostgreSQL connection
 
+ASYNC_DATABASE_URL = make_url(DATABASE_URL).set(
+    drivername="postgresql+psycopg"
+)
+
+
+async_engine = create_async_engine(
+    ASYNC_DATABASE_URL,
+    hide_parameters=True,
+    pool_pre_ping=True,
+    pool_size=2,
+    max_overflow=3,
+    pool_timeout=30,
+    pool_recycle=1800,
+)
+
+
+AsyncSessionLocal = async_sessionmaker(
+    bind=async_engine,
+    class_=AsyncSession,
+    autoflush=False,
+    expire_on_commit=False,
+)
+
+async def get_async_db() -> AsyncGenerator[AsyncSession, None]:
+
+    async with AsyncSessionLocal() as session:
+        try:
+            yield session
+
+        except Exception:
+            await session.rollback()
+            raise
 
 class Base(DeclarativeBase):
     pass
@@ -186,3 +230,11 @@ def init_db():
     # Schema changes are managed through Alembic migrations.
     with engine.connect() as connection:
         connection.execute(text("SELECT 1"))
+async def init_async_db():
+
+    async with async_engine.connect() as connection:
+        await connection.execute(text("SELECT 1"))
+
+
+async def close_async_db():
+    await async_engine.dispose()

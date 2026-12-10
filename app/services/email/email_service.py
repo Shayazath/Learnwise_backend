@@ -1,4 +1,5 @@
 import smtplib
+import ssl
 from email.message import EmailMessage
 from email.utils import formataddr
 
@@ -49,11 +50,11 @@ def send_email(
     try:
         with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as server:
             server.ehlo()
-            server.starttls()
+            server.starttls(context=ssl.create_default_context())
             server.ehlo()
 
             server.login(SMTP_USERNAME, SMTP_PASSWORD)
             server.send_message(message)
 
-    except (smtplib.SMTPException, OSError) as exc:
-        raise RuntimeError(f"Email delivery failed: {exc}") from exc
+    except (smtplib.SMTPException, OSError):
+        raise RuntimeError("Email delivery failed.") from None

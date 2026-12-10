@@ -6,6 +6,9 @@ from datetime import datetime, timedelta, timezone
 from html import escape
 
 from fastapi import HTTPException, status
+from fastapi.concurrency import run_in_threadpool
+from sqlalchemy import delete, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.config import (
@@ -38,72 +41,56 @@ def hash_otp(email: str, purpose: str, otp: str) -> str:
     ).hexdigest()
 
 
-def send_registration_otp(
-    db: Session,
+async def send_registration_otp(
+    db: AsyncSession,
     email: str,
-    full_name: str,
-    password_hash: str,
+    full_name: str | None = None,
+    password_hash: str | None = None,
 ) -> None:
-    """Create and send a registration verification OTP."""
-
-    email = email.strip().lower()
-    now = datetime.now(timezone.utc)
-
-    verification = (
-        db.query(EmailVerification)
-        .filter(
-            EmailVerification.email == email,
-            EmailVerification.purpose == REGISTRATION_PURPOSE,
-        )
-        .with_for_update()
-        .first()
+    """Issue a code, or resend using the pending registration details."""
+    # A row lock alone cannot serialize first requests when no row exists.
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"learnyah:registration:{email}"},
     )
+    verification = await lock_registration_otp(db, email)
 
-    if verification:
+    if full_name is None:
+        if verification is None:
+            raise HTTPException(400, "No pending registration found. Please register again.")
+        full_name = verification.full_name
+        password_hash = verification.password_hash
+        if not full_name or not password_hash:
+            raise HTTPException(400, "Invalid registration verification request.")
+    elif await db.scalar(select(User.id).where(User.email == email)):
+        raise HTTPException(409, "An account with this email already exists.")
+
+    now = datetime.now(timezone.utc)
+    if verification is not None:
         elapsed = (now - verification.last_sent_at).total_seconds()
-
         if elapsed < OTP_RESEND_COOLDOWN_SECONDS:
-            remaining = max(
-                1,
-                OTP_RESEND_COOLDOWN_SECONDS - int(elapsed),
-            )
-
+            remaining = OTP_RESEND_COOLDOWN_SECONDS - int(elapsed)
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail=f"Please wait {remaining} seconds before requesting another OTP.",
+                headers={"Retry-After": str(remaining)},
             )
+    else:
+        verification = EmailVerification(email=email, purpose=REGISTRATION_PURPOSE)
+        db.add(verification)
 
     otp = generate_otp()
     otp_hash = hash_otp(email, REGISTRATION_PURPOSE, otp)
+    verification.otp_hash = otp_hash
+    verification.full_name = full_name
+    verification.password_hash = password_hash
+    verification.expires_at = now + timedelta(minutes=OTP_EXPIRE_MINUTES)
+    verification.attempts = 0
+    verification.last_sent_at = now
 
-    if verification:
-        verification.otp_hash = otp_hash
-        verification.full_name = full_name
-        verification.password_hash = password_hash
-        verification.expires_at = now + timedelta(
-            minutes=OTP_EXPIRE_MINUTES
-        )
-        verification.attempts = 0
-        verification.last_sent_at = now
-    else:
-        verification = EmailVerification(
-            email=email,
-            purpose=REGISTRATION_PURPOSE,
-            otp_hash=otp_hash,
-            full_name=full_name,
-            password_hash=password_hash,
-            expires_at=now + timedelta(minutes=OTP_EXPIRE_MINUTES),
-            attempts=0,
-            last_sent_at=now,
-        )
-        db.add(verification)
-
-    try:
-        db.commit()
-        db.refresh(verification)
-    except Exception:
-        db.rollback()
-        raise
+    await db.flush()
+    verification_id = verification.id
+    await db.commit()
 
     safe_name = escape(full_name)
 
@@ -132,49 +119,44 @@ def send_registration_otp(
     """
 
     try:
-        send_email(
+        await run_in_threadpool(
+            send_email,
             to_email=email,
             subject=subject,
             body_text=body_text,
             body_html=body_html,
         )
     except Exception:
-        # Remove the OTP only if this is still the OTP we attempted to send.
-        db.rollback()
+        # A failed send must never delete a newer code or undo user creation.
+        await db.execute(
+            delete(EmailVerification).where(
+                EmailVerification.id == verification_id,
+                EmailVerification.otp_hash == otp_hash,
+                EmailVerification.last_sent_at == now,
+            )
+        )
+        await db.commit()
+        raise HTTPException(500, "Email delivery failed.") from None
 
-        db.query(EmailVerification).filter(
-            EmailVerification.id == verification.id,
-            EmailVerification.otp_hash == otp_hash,
-        ).delete(synchronize_session=False)
 
-        db.commit()
-        raise
-
-
-def verify_registration_otp(
-    db: Session,
-    email: str,
-    otp: str,
-) -> EmailVerification:
-    """
-    Verify a registration OTP.
-
-    On success, returns the locked verification record.
-    The caller must create the user and delete this record
-    in the same database transaction.
-    """
-
-    email = email.strip().lower()
-
-    verification = (
-        db.query(EmailVerification)
-        .filter(
+async def lock_registration_otp(db: AsyncSession, email: str) -> EmailVerification | None:
+    return await db.scalar(
+        select(EmailVerification)
+        .where(
             EmailVerification.email == email,
             EmailVerification.purpose == REGISTRATION_PURPOSE,
         )
         .with_for_update()
-        .first()
     )
+
+
+async def verify_registration_otp(
+    db: AsyncSession,
+    email: str,
+    otp: str,
+) -> EmailVerification:
+    """Return the locked record for consumption in the user transaction."""
+    verification = await lock_registration_otp(db, email)
 
     if not verification:
         raise HTTPException(
@@ -190,8 +172,6 @@ def verify_registration_otp(
         expires_at = expires_at.replace(tzinfo=timezone.utc)
 
     if now >= expires_at:
-        db.delete(verification)
-        db.commit()
 
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -215,7 +195,7 @@ def verify_registration_otp(
         expected_hash,
     ):
         verification.attempts += 1
-        db.commit()
+        await db.commit()
 
         remaining = OTP_MAX_ATTEMPTS - verification.attempts
 

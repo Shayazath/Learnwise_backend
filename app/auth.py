@@ -9,14 +9,14 @@ import jwt
 from fastapi import Cookie, Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pwdlib import PasswordHash
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import (
     JWT_SECRET_KEY,
     JWT_ALGORITHM,
     ACCESS_TOKEN_EXPIRE_MINUTES,
 )
-from app.db import SessionLocal, User
+from app.db import SessionLocal, User, get_async_db
 
 
 password_hash = PasswordHash.recommended()
@@ -99,7 +99,7 @@ def clear_auth_cookie(response):
     )
 
 
-def get_current_user(
+async def get_current_user(
     access_token: str | None = Cookie(
         default=None,
         alias=ACCESS_COOKIE_NAME,
@@ -107,7 +107,7 @@ def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(
         bearer_scheme
     ),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_async_db),
 ) -> User:
     unauthorized = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -139,13 +139,11 @@ def get_current_user(
     except (jwt.InvalidTokenError, ValueError, KeyError, TypeError):
         raise unauthorized
 
-    user = (
-        db.query(User)
-        .filter(User.id == user_id)
-        .first()
-    )
+    user = await db.get(User, user_id)
 
     if user is None:
         raise unauthorized
 
+    # Release the connection before the handler performs other I/O.
+    await db.commit()
     return user

@@ -85,3 +85,9 @@ OTP_SECRET_KEY = os.getenv("OTP_SECRET_KEY")
 
 if not OTP_SECRET_KEY:
     raise RuntimeError("OTP_SECRET_KEY is missing from environment variables.")
+
+WORKATO_ENABLED = os.getenv("WORKATO_ENABLED", "false").strip().lower() == "true"
+WORKATO_STUDENT_REGISTRATION_WEBHOOK_URL = os.getenv(
+    "WORKATO_STUDENT_REGISTRATION_WEBHOOK_URL", ""
+).strip()
+WORKATO_TIMEOUT = os.getenv("WORKATO_TIMEOUT", "10")
