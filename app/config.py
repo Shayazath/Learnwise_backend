@@ -27,6 +27,8 @@ JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 if not JWT_SECRET_KEY:
     raise RuntimeError("JWT_SECRET_KEY is missing from environment variables.")
 
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "1066822843146-lsm9i60f95qi5hr37cr84p6qsb0fn8s0.apps.googleusercontent.com").strip()
+
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = int(
     os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30")

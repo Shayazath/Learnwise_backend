@@ -10,6 +10,10 @@ from fastapi import (
     status,
 )
 from fastapi.concurrency import run_in_threadpool
+from google.auth import exceptions as google_auth_errors
+from google.auth.transport.requests import Request as GoogleRequest
+from google.oauth2 import id_token
+from pydantic import EmailStr, TypeAdapter, ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,11 +27,17 @@ from app.auth import (
     create_access_token,
     clear_auth_cookie,
 )
-from app.config import ACCESS_TOKEN_EXPIRE_MINUTES, OTP_EXPIRE_MINUTES, WORKATO_ENABLED
+from app.config import (
+    ACCESS_TOKEN_EXPIRE_MINUTES,
+    GOOGLE_CLIENT_ID,
+    OTP_EXPIRE_MINUTES,
+    WORKATO_ENABLED,
+)
 from app.db import User, get_async_db
 from app.schemas import (
     RegisterRequest,
     LoginRequest,
+    GoogleLoginRequest,
     UserResponse,
     ProfileUpdateRequest,
     ChangePasswordRequest,
@@ -105,7 +115,7 @@ async def login(
         db.expunge(user)
     await db.rollback()
 
-    if not user or not await run_in_threadpool(
+    if not user or not user.password_hash or not await run_in_threadpool(
         verify_password, payload.password, user.password_hash
     ):
         raise HTTPException(
@@ -127,6 +137,117 @@ async def login(
     return {
         "access_token": token,
         "expires_in": expires_in,
+        "token_type": "bearer",
+        "user": UserResponse.model_validate(user),
+    }
+
+
+def google_registration_email(claims: dict) -> str:
+    try:
+        email = TypeAdapter(EmailStr).validate_python(claims.get("email")).lower()
+    except ValidationError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Google did not provide a valid email address.",
+        ) from None
+
+    # Google is authoritative for Gmail and verified Workspace addresses.
+    hosted_domain = claims.get("hd")
+    if len(email) > 255 or (
+        not email.endswith("@gmail.com")
+        and not (isinstance(hosted_domain, str) and hosted_domain)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Use email registration to verify this address directly.",
+        )
+
+    return email
+
+
+@router.post("/google")
+async def login_with_google(
+    payload: GoogleLoginRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_async_db),
+):
+    if not GOOGLE_CLIENT_ID:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Google sign-in is not configured.",
+        )
+
+    try:
+        claims = await run_in_threadpool(
+            id_token.verify_oauth2_token,
+            payload.credential,
+            GoogleRequest(),
+            GOOGLE_CLIENT_ID,
+        )
+    except google_auth_errors.TransportError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Google sign-in is temporarily unavailable.",
+        ) from None
+    except (ValueError, google_auth_errors.GoogleAuthError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Google sign-in credential.",
+        ) from None
+
+    google_sub = claims.get("sub")
+    if (
+        not isinstance(google_sub, str)
+        or not 1 <= len(google_sub) <= 255
+        or claims.get("email_verified") is not True
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="A verified Google identity is required.",
+        )
+
+    google_user = select(User).where(User.google_sub == google_sub)
+    user = await db.scalar(google_user)
+    if user is None:
+        email = google_registration_email(claims)
+        email_conflict = HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists. Sign in using your existing method.",
+        )
+        name = claims.get("name")
+        full_name = name.strip()[:100] if isinstance(name, str) else ""
+        user = User(
+            full_name=full_name if len(full_name) >= 2 else "LearnYah user",
+            email=email,
+            google_sub=google_sub,
+        )
+        db.add(user)
+
+        try:
+            await db.commit()
+        except IntegrityError as exc:
+            await db.rollback()
+            if getattr(exc.orig, "sqlstate", None) != "23505":
+                raise
+            # A concurrent sign-in may have just registered this same Google user.
+            user = await db.scalar(google_user)
+            if user is None:
+                raise email_conflict from None
+        else:
+            if WORKATO_ENABLED:
+                background_tasks.add_task(
+                    trigger_student_registration,
+                    request.app.state.http_client,
+                    student_id=str(user.id),
+                    full_name=user.full_name,
+                    email=user.email,
+                    registered_at=datetime.now(timezone.utc).isoformat(),
+                )
+
+    return {
+        "access_token": create_access_token(user.id),
+        "expires_in": ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         "token_type": "bearer",
         "user": UserResponse.model_validate(user),
     }
@@ -340,11 +461,16 @@ async def change_password(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_async_db),
 ):
-    if not await run_in_threadpool(
+    if not current_user.password_hash or not await run_in_threadpool(
         verify_password,
         payload.current_password,
         current_user.password_hash,
     ):
+        if current_user.google_sub:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Your account is linked to Google sign-in. Use Google to change your password.",
+            )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Your current password is incorrect.",
